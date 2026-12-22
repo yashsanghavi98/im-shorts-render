@@ -1,0 +1,45 @@
+# Renders a shot of the JS film engine (src/film) as frames, in parallel pieces. Settings live in .github/film.json; pushing a change to
+# that file starts a render. Frames land as frames-NN.tar in the release named by "tag" (private repo, so the release is private too).
+name: Film
+on:
+  push:
+    paths: ['.github/film.json']
+permissions:
+  contents: write
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      parts: ${{ steps.p.outputs.parts }}
+      tag: ${{ steps.p.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: p
+        run: |
+          echo "parts=$(jq -c '[range(.parts)]' .github/film.json)" >> "$GITHUB_OUTPUT"
+          echo "tag=$(jq -r .tag .github/film.json)" >> "$GITHUB_OUTPUT"
+      - env: {GH_TOKEN: '${{ github.token }}'}
+        run: gh release view "${{ steps.p.outputs.tag }}" >/dev/null 2>&1 || gh release create "${{ steps.p.outputs.tag }}" --title "${{ steps.p.outputs.tag }}" --notes "Film frames" --prerelease
+  render:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix:
+        part: ${{ fromJson(needs.plan.outputs.parts) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: {node-version: 22}
+      - run: |
+          mkdir -p /tmp/t && cd /tmp/t && npm init -y >/dev/null && npm i three@0.170.0 clipper-lib@6.4.2 esbuild playwright-core --no-audit --no-fund
+          ln -s /tmp/t/node_modules "$GITHUB_WORKSPACE/node_modules"
+      - env: {GH_TOKEN: '${{ github.token }}', PW: /tmp/t/node_modules/}
+        run: |
+          J=.github/film.json; F=$(jq .frames $J); N=$(jq .parts $J); I=${{ matrix.part }}; A=$((I*F/N)); B=$(((I+1)*F/N))
+          export FILM_W=$(jq .width $J); s=$(date +%s)
+          node tools/film/shoot.mjs "$(jq -r .entry $J)" out "@$A:$B:1:$(jq .passes $J)"
+          echo "$((B-A)) frames in $(( $(date +%s)-s )) s on $(nproc) cores" | tee -a "$GITHUB_STEP_SUMMARY"
+          P=frames-$(printf %02d $I).tar; tar -cf "$P" -C out .; gh release upload "${{ needs.plan.outputs.tag }}" "$P" --clobber
